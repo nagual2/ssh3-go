@@ -209,6 +209,16 @@ func (r *channelRecvRing) fill() error {
 // compactToFront moves the buffered bytes to the front of the ring storage,
 // shifting the logical offsets. Every view handed out before it is dead
 // (the frame queue is empty), so no live slice breaks.
+//
+// The wrapped prefix and the suffix overlap in the physical storage: moving
+// the prefix behind the suffix first clobbers the suffix's tail (the
+// destination [l1, l1+l2) reaches into the suffix source [head, head+l1)
+// whenever buffered > head), and moving the suffix first would clobber the
+// prefix sitting at [0, l2). The prefix is therefore staged in a pooled
+// scratch buffer while the suffix moves out from under it — the two-step
+// memmove argument only covers overlap inside one copy call, not between
+// them (R3 defect 6: the checksum re-read parsed shifted streams and died
+// with "packet too long" once the fill ran this far ahead of the parse).
 func (r *channelRecvRing) compactToFront() {
 	m := int(r.front()) // == r.s when the queue is empty
 	head := r.s % r.capacity
@@ -219,11 +229,19 @@ func (r *channelRecvRing) compactToFront() {
 	}
 	l2 := buffered - l1
 	if l2 > 0 {
-		// the wrapped prefix moves behind the suffix first: the copy is a
-		// memmove, so the overlapping region reads as the original bytes
-		copy(r.buf[l1:l1+l2], r.buf[0:l2])
-	}
-	if l1 > 0 {
+		bp := scratchBufs.Get().(*[]byte)
+		if cap(*bp) < l2 {
+			*bp = make([]byte, l2)
+		}
+		prefix := (*bp)[:l2]
+		copy(prefix, r.buf[0:l2])
+		if l1 > 0 {
+			copy(r.buf[0:l1], r.buf[head:head+l1])
+		}
+		copy(r.buf[l1:l1+l2], prefix)
+		*bp = (*bp)[:0]
+		scratchBufs.Put(bp)
+	} else if l1 > 0 {
 		copy(r.buf[0:l1], r.buf[head:head+l1])
 	}
 	r.s -= m
