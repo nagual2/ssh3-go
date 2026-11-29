@@ -46,6 +46,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 
 	"github.com/kevinburke/ssh_config"
 )
@@ -129,6 +130,20 @@ type Resolver struct {
 	hasMatch        bool
 	localUser       string
 	execRunner      func(command string) bool
+
+	// parsed caches the decoded configuration per alias and user: a lookup
+	// decodes the whole (Include-expanded) text, and one client dial performs
+	// about a dozen of them. Guarded by mu; the decoded values are never
+	// written after they are stored.
+	mu     sync.Mutex
+	parsed map[parsedConfigKey]*ssh_config.Config
+}
+
+// parsedConfigKey names one decoded configuration: the resolution depends on
+// the alias and on the user known before the config is read.
+type parsedConfigKey struct {
+	alias string
+	user  string
 }
 
 // New builds a Resolver from the raw content of a user SSH config file. The
@@ -166,10 +181,42 @@ func New(userConfigPath string, userConfigBytes []byte) (*Resolver, error) {
 // URL); when empty, the local OS user is assumed, as ssh(1) does. Configs
 // without any Match block are returned exactly as ssh_config.DecodeBytes
 // would parse them, byte for byte. A nil Resolver resolves to a nil config.
+//
+// The configuration is decoded once per alias and user; later lookups hand
+// out the same value. Every caller reads it (Get and GetAll only), so the
+// sharing is safe, and the repeated decoding no longer scales with the
+// number of lookups a dial makes.
 func (r *Resolver) ConfigForHost(alias string, user string) (*ssh_config.Config, error) {
 	if r == nil {
 		return nil, nil
 	}
+	key := parsedConfigKey{alias: alias, user: user}
+	r.mu.Lock()
+	cfg := r.parsed[key]
+	r.mu.Unlock()
+	if cfg != nil {
+		return cfg, nil
+	}
+	cfg, err := r.decode(alias, user)
+	if err != nil {
+		// the error is not cached: a later lookup reports it again
+		return nil, err
+	}
+	r.mu.Lock()
+	if r.parsed == nil {
+		r.parsed = make(map[parsedConfigKey]*ssh_config.Config)
+	}
+	if cached := r.parsed[key]; cached != nil {
+		cfg = cached
+	} else {
+		r.parsed[key] = cfg
+	}
+	r.mu.Unlock()
+	return cfg, nil
+}
+
+// decode performs one resolution of the configuration for alias and user.
+func (r *Resolver) decode(alias string, user string) (*ssh_config.Config, error) {
 	if !r.hasMatch {
 		// Fast path: no Match block, parse the config as-is.
 		return ssh_config.DecodeBytes(r.userConfigBytes)
@@ -522,7 +569,7 @@ func parseHostPatterns(rest string, line configLine) ([]*ssh_config.Pattern, err
 	strs := strings.Fields(normalizeValue(rest))
 	patterns := make([]*ssh_config.Pattern, 0, len(strs))
 	for _, s := range strs {
-		p, err := ssh_config.NewPattern(s)
+		p, err := compiledPattern(s)
 		if err != nil {
 			return nil, fmt.Errorf("%s: invalid host pattern %q: %v", line.pos(), s, err)
 		}
@@ -530,6 +577,39 @@ func parseHostPatterns(rest string, line configLine) ([]*ssh_config.Pattern, err
 	}
 	return patterns, nil
 }
+
+// compiledPattern returns the compiled Pattern for one spelling, compiling it
+// once per process: ssh_config.NewPattern compiles a regular expression, and
+// a configuration whose Include glob pulls in many copies of one file would
+// otherwise compile the same patterns again and again while the Resolver is
+// built. Patterns are read-only values, so sharing them is safe. The cache is
+// fed from the configuration files only and grows with the number of distinct
+// spellings in them.
+func compiledPattern(s string) (*ssh_config.Pattern, error) {
+	patternCache.Lock()
+	p, ok := patternCache.compiled[s]
+	patternCache.Unlock()
+	if ok {
+		return p, nil
+	}
+	p, err := ssh_config.NewPattern(s)
+	if err != nil {
+		return nil, err
+	}
+	patternCache.Lock()
+	if first, ok := patternCache.compiled[s]; ok {
+		p = first
+	} else {
+		patternCache.compiled[s] = p
+	}
+	patternCache.Unlock()
+	return p, nil
+}
+
+var patternCache = struct {
+	sync.Mutex
+	compiled map[string]*ssh_config.Pattern
+}{compiled: make(map[string]*ssh_config.Pattern)}
 
 // parseMatchCriteria parses the argument list of a Match line. Unknown
 // criteria are rejected so that a typo never silently changes which blocks
@@ -679,7 +759,7 @@ func parsePatternList(value string) ([]*ssh_config.Pattern, error) {
 		if entry == "" {
 			continue
 		}
-		p, err := ssh_config.NewPattern(entry)
+		p, err := compiledPattern(entry)
 		if err != nil {
 			return nil, fmt.Errorf("invalid pattern %q: %v", entry, err)
 		}

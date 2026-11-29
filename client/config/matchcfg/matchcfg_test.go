@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/kevinburke/ssh_config"
@@ -831,5 +832,103 @@ func TestIncludeMatchSyntaxErrorNamesIncludedFile(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), `unsupported Match criterion "bogus"`) {
 		t.Errorf("error %q must explain the unsupported criterion", err.Error())
+	}
+}
+
+// A Resolver decodes the configuration once per alias and user. Every lookup
+// used to decode the whole Include-expanded text again, and one client dial
+// performs about a dozen lookups: on a large configuration the repeated
+// decoding dominated the cold dial (the R3 defect 4 root cause — about 14 ms
+// per lookup on an 850-line configuration, some 200 ms per dial). The decoded
+// Config is read-only for every caller (Get and GetAll only), so handing out
+// the same value is safe.
+func TestResolverDecodesOncePerAliasAndUser(t *testing.T) {
+	r := mustNew(t, "Host a\n  Port 2222\nHost b\n  Port 3333\n", "max")
+
+	first, err := r.ConfigForHost("a", "u")
+	if err != nil {
+		t.Fatalf("ConfigForHost: %v", err)
+	}
+	again, err := r.ConfigForHost("a", "u")
+	if err != nil {
+		t.Fatalf("ConfigForHost: %v", err)
+	}
+	if first == nil || first != again {
+		t.Fatalf("ConfigForHost decoded the configuration again for the same alias and user: %p and %p", first, again)
+	}
+
+	// Get and GetAll ride the decoded configuration of the local user
+	localUser, err := r.ConfigForHost("a", "")
+	if err != nil {
+		t.Fatalf("ConfigForHost: %v", err)
+	}
+	v, err := r.Get("a", "Port")
+	if err != nil || v != "2222" {
+		t.Fatalf("Get(a, Port) = %q, %v; want 2222", v, err)
+	}
+	all, err := r.GetAll("a", "Port")
+	if err != nil || len(all) != 1 || all[0] != "2222" {
+		t.Fatalf("GetAll(a, Port) = %q, %v; want [2222]", all, err)
+	}
+	if again, err := r.ConfigForHost("a", ""); err != nil || again != localUser {
+		t.Fatalf("Get/GetAll did not reuse the decoded configuration of the local user")
+	}
+
+	// another alias or another user resolves on its own
+	if other, err := r.ConfigForHost("b", "u"); err != nil || other == first {
+		t.Fatalf("a different alias must get its own resolution (err %v)", err)
+	}
+	if other, err := r.ConfigForHost("a", "v"); err != nil || other == first {
+		t.Fatalf("a different user must get its own resolution (err %v)", err)
+	}
+
+	// concurrent lookups see the one decoded value
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 50; j++ {
+				cfg, err := r.ConfigForHost("a", "u")
+				if err != nil || cfg != first {
+					t.Errorf("concurrent ConfigForHost: err %v, config %p (want %p)", err, cfg, first)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+// Identical patterns are compiled once. ssh_config.NewPattern compiles a
+// regular expression, and a configuration whose Include glob pulls in many
+// copies of one file used to compile the same patterns again and again while
+// the Resolver was built. Patterns are read-only values, so sharing one
+// compiled Pattern per spelling is safe.
+func TestPatternsAreCompiledOncePerSpelling(t *testing.T) {
+	line := configLine{num: 1}
+	first, err := parseHostPatterns("*.example.com !bad.example.com", line)
+	if err != nil {
+		t.Fatalf("parseHostPatterns: %v", err)
+	}
+	again, err := parseHostPatterns("*.example.com !bad.example.com", line)
+	if err != nil {
+		t.Fatalf("parseHostPatterns: %v", err)
+	}
+	if len(first) != 2 || len(again) != 2 {
+		t.Fatalf("parseHostPatterns returned %d and %d patterns, want 2 each", len(first), len(again))
+	}
+	for i := range first {
+		if first[i] != again[i] {
+			t.Fatalf("pattern %q compiled again: %p and %p", first[i], first[i], again[i])
+		}
+	}
+	// the Match criteria share the compiled patterns with the Host lines
+	list, err := parsePatternList("*.example.com,!bad.example.com")
+	if err != nil {
+		t.Fatalf("parsePatternList: %v", err)
+	}
+	if len(list) != 2 || list[0] != first[0] || list[1] != first[1] {
+		t.Fatalf("parsePatternList must share the compiled patterns with the Host lines")
 	}
 }
