@@ -220,8 +220,15 @@ func withinRoot(abs, root string) bool {
 // Two namespaces share the wire: jail-relative paths ("docs/f", "/docs/f")
 // resolve under the user's home directory, while server-absolute paths
 // ("/home/user/docs/f") are honored as-is when they already live inside the
-// jail — the spelling a user knows from an interactive shell. Absolute
-// paths outside the jail remain an escape error.
+// jail — the spelling a user knows from an interactive shell. An absolute
+// path outside the jail falls back to the jail-relative namespace: like a
+// chroot, the jail has no "outside", so the spelling can only ever land
+// inside the home directory.
+//
+// The tilde of the session user names the jail root, the way internal-sftp
+// serves it: "~" is the home directory the jail is rooted at and "~/f" its
+// jail-relative path. "~other" has no home it could reach from inside the
+// jail and refuses.
 //
 // In the chroot mode this mapping is only the namespace translation: the
 // kernel confines the child to the jail root, so even a mapped path cannot
@@ -230,6 +237,19 @@ func (h *sftpHandlers) resolveJailed(clientPath string) (string, error) {
 	trimmed := strings.TrimSpace(clientPath)
 	if trimmed == "" {
 		trimmed = "/"
+	}
+	// the tilde is the jail root, never a path segment: left alone it
+	// named a literal "~" directory inside the home, and the transfer
+	// reported success while landing there. The sftp server hands its
+	// handlers a clean absolute POSIX path — a relative "~/f" is joined
+	// onto "/" — so the tilde arrives as the first segment of "/~/f".
+	segment := strings.TrimLeft(trimmed, "/")
+	if strings.HasPrefix(segment, "~") {
+		name := segment[1:]
+		if name != "" && name[0] != '/' {
+			return "", fmt.Errorf("path %q: only the session user's ~ resolves inside the home directory jail", clientPath)
+		}
+		trimmed = "/" + strings.TrimPrefix(name, "/")
 	}
 	if filepath.IsAbs(filepath.FromSlash(trimmed)) {
 		abs := filepath.Clean(filepath.FromSlash(trimmed))
