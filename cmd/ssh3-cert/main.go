@@ -97,6 +97,18 @@ func runTrustUpdateCmd(args []string, opts trustupdate.Options) int {
 		return exitStale
 	}
 	opts.URL = url
+	if opts.Fetch == nil && opts.Anchors == nil {
+		// the product fetch rides the client anchor store (the C P6S-08,
+		// 0.5.24): the embedded set, the user ca-bundle and the platform
+		// store — the landing overlay never anchors its own download.
+		// The resolve failure degrades to the neutral system store (the
+		// fetch stays verified, only narrower).
+		if dir, err := trustupdate.DefaultStateDir(); err == nil {
+			opts.Anchors = trustupdate.UpdateAnchors(dir)
+		} else {
+			log.Warn().Msgf("could not resolve the state dir, the fetch rides the system store: %s", err)
+		}
+	}
 	if _, err := trustupdate.Run(opts); err != nil {
 		log.Error().Msgf("%s", err)
 		return exitStale

@@ -33,6 +33,7 @@ import (
 
 	"github.com/rs/zerolog/log"
 
+	"github.com/francoismichel/ssh3/internal/trustbundle"
 	"github.com/francoismichel/ssh3/internal/trustupdate"
 )
 
@@ -112,13 +113,14 @@ const (
 // report snapshot scripts/trust-roots/, the TLS-distrusted rows out,
 // the DER SHA-256 of every row verified at the generation time. The
 // generator rides scripts/gen-trust-bundle; the meta names the exact
-// snapshot the set derives from.
+// snapshot the set derives from. The embeds live in
+// internal/trustbundle since the R16 P6S-08 port — the ssh3-cert
+// binary rides the same anchor materials.
 
-//go:embed trust-roots.pem
-var trustRootsPEM []byte
-
-//go:embed trust-roots.meta
-var trustRootsMeta []byte
+var (
+	trustRootsPEM  = trustbundle.EmbeddedPEM()
+	trustRootsMeta = trustbundle.EmbeddedMeta()
+)
 
 // trustBundleFilePath resolves the bundle overlay path: the state dir
 // the trust update lands into and the dial read — one name (the ssh3-c
@@ -132,19 +134,7 @@ func trustBundleFilePath(ssh3Dir string) string {
 // the phase-1c update. The absent files are the plain shape (the fresh
 // home), the unreadable ones lose only their trust.
 func loadTrustBundleBundles(ssh3Dir string) [][]byte {
-	var bundles [][]byte
-
-	bundlePath := caBundleFilePath(ssh3Dir)
-	filePEM, err := os.ReadFile(bundlePath)
-	switch {
-	case err == nil:
-		bundles = append(bundles, filePEM)
-	case os.IsNotExist(err):
-		// the optional bundle file is absent: the embedded roots carry
-		// the trust alone
-	default:
-		log.Warn().Msgf("ca-bundle: could not read %s: %s", bundlePath, err)
-	}
+	bundles := loadCABundleOnly(ssh3Dir)
 
 	overlayPath := trustBundleFilePath(ssh3Dir)
 	overlayPEM, err := os.ReadFile(overlayPath)
@@ -158,6 +148,31 @@ func loadTrustBundleBundles(ssh3Dir string) [][]byte {
 	}
 	return bundles
 }
+
+// loadCABundleOnly gathers the user ca-bundle of the R7-T1 bootstrap —
+// the bundle slice without the trust-bundle overlay.
+func loadCABundleOnly(ssh3Dir string) [][]byte {
+	var bundles [][]byte
+
+	bundlePath := caBundleFilePath(ssh3Dir)
+	filePEM, err := os.ReadFile(bundlePath)
+	switch {
+	case err == nil:
+		bundles = append(bundles, filePEM)
+	case os.IsNotExist(err):
+		// the optional bundle file is absent: the embedded roots carry
+		// the trust alone
+	default:
+		log.Warn().Msgf("ca-bundle: could not read %s: %s", bundlePath, err)
+	}
+	return bundles
+}
+
+// buildUpdateAnchorPool moved to internal/trustupdate with the R16
+// P6S-08 port — trustupdate.UpdateAnchors(stateDir), the composition
+// the ssh3-cert binary rides (the pool of the update fetch: the
+// embedded set, the ca-bundle and the platform store, never the
+// trust-bundle overlay).
 
 // buildPolicyPool assembles the dial anchor pool over the policy with
 // the platform store inputs injected (the seam the units ride — the

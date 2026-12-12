@@ -15,6 +15,7 @@ package trustupdate
 
 import (
 	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/pem"
@@ -55,12 +56,21 @@ type FetchFunc func(url string) ([]byte, error)
 
 // Options carries one run: the source url, the landing dir (the empty
 // value rides DefaultStateDir), the validation floor (0 rides
-// CertFloor) and the fetch hook (nil rides the https transport).
+// CertFloor), the fetch hook (nil rides the https transport) and the
+// anchor pool of the fetch.
 type Options struct {
 	URL      string
 	Dir      string
 	MinCerts int
 	Fetch    FetchFunc
+	// Anchors is the client anchor store the default fetch verifies the
+	// endpoint against (the C P6S-08, 0.5.24 b890346: a MITM or a
+	// poisoned DNS must not substitute the root set the client anchors
+	// every later dial with). The product path rides the trust-store
+	// merge WITHOUT the landing overlay — the fetched trust never
+	// anchors its own download. nil rides the neutral system store (the
+	// library floor); an explicit pool never falls back to it.
+	Anchors *x509.CertPool
 }
 
 // DefaultStateDir resolves the client state directory (~/.ssh3, the
@@ -177,7 +187,14 @@ func fetchBody(opts Options) ([]byte, error) {
 		return nil, fmt.Errorf("the source url %q rides the plain %q scheme, the neutral transport is https", opts.URL, parsed.Scheme)
 	}
 
-	client := &http.Client{Timeout: FetchTimeout}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	if opts.Anchors != nil {
+		if transport.TLSClientConfig == nil {
+			transport.TLSClientConfig = &tls.Config{}
+		}
+		transport.TLSClientConfig.RootCAs = opts.Anchors
+	}
+	client := &http.Client{Timeout: FetchTimeout, Transport: transport}
 	resp, err := client.Get(opts.URL)
 	if err != nil {
 		log.Warn().Msgf("the trust bundle fetch of %s failed", opts.URL)

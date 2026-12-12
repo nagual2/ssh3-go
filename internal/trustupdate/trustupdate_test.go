@@ -19,6 +19,8 @@ import (
 	"encoding/pem"
 	"fmt"
 	"math/big"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -195,4 +197,82 @@ func TestBundlePathRidesTheStateDir(t *testing.T) {
 	if got, want := BundlePath("/home/u/.ssh3"), filepath.Join("/home/u/.ssh3", "trust-bundle.pem"); got != want {
 		t.Errorf("BundlePath rides %q, want %q", got, want)
 	}
+}
+
+// The P6S-08 canon (the C 0.5.24 b890346): the default fetch verifies
+// the endpoint against the client anchor pool — the fetched trust never
+// anchors its own download, and a refusal keeps the previous copy.
+
+func TestFetchVerifiesAgainstAnchors(t *testing.T) {
+	body := bundleFixture(t, 40)
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, body)
+	}))
+	defer srv.Close()
+
+	anchors := x509.NewCertPool()
+	anchors.AddCert(srv.Certificate())
+	dir := t.TempDir()
+	if _, err := Run(Options{URL: srv.URL, Dir: dir, Anchors: anchors}); err != nil {
+		t.Fatalf("the anchored fetch must land: %s", err)
+	}
+	readFile(t, BundlePath(dir))
+}
+
+func TestFetchRefusesForeignAnchorStore(t *testing.T) {
+	body := bundleFixture(t, 40)
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, body)
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	previous := bundleFixture(t, 35)
+	if err := os.WriteFile(BundlePath(dir), []byte(previous), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// the anchor store of an unrelated world: the empty pool refuses
+	// every endpoint (an explicit pool never falls back to the system
+	// store — the neutral floor rides only the unset Anchors)
+	if _, err := Run(Options{URL: srv.URL, Dir: dir, Anchors: x509.NewCertPool()}); err == nil {
+		t.Fatal("the foreign anchor store must refuse the fetch")
+	}
+	if got := readFile(t, BundlePath(dir)); got != previous {
+		t.Fatalf("the refusal must keep the previous copy")
+	}
+}
+
+func TestUpdateAnchorsExcludesOverlay(t *testing.T) {
+	dir := t.TempDir()
+	caPEM := makeCertPEM(t, "Ca Bundle Root")
+	if err := os.WriteFile(CABundlePath(dir), []byte(caPEM), 0600); err != nil {
+		t.Fatal(err)
+	}
+	overlayPEM := makeCertPEM(t, "Overlay Root")
+	if err := os.WriteFile(BundlePath(dir), []byte(overlayPEM), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	pool := UpdateAnchors(dir)
+	caCert := parsePEMCert(t, caPEM)
+	if _, err := caCert.Verify(x509.VerifyOptions{Roots: pool, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}); err != nil {
+		t.Fatalf("the ca-bundle anchor must ride the pool: %s", err)
+	}
+	overlayCert := parsePEMCert(t, overlayPEM)
+	if _, err := overlayCert.Verify(x509.VerifyOptions{Roots: pool, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}); err == nil {
+		t.Fatal("the trust-bundle overlay must not anchor the update fetch")
+	}
+}
+
+func parsePEMCert(t *testing.T, pemBody string) *x509.Certificate {
+	t.Helper()
+	block, _ := pem.Decode([]byte(pemBody))
+	if block == nil {
+		t.Fatal("no PEM body in the input")
+	}
+	c, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
 }

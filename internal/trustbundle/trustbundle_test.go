@@ -23,7 +23,6 @@ import (
 	"encoding/pem"
 	"math/big"
 	"os"
-	"path"
 	"sort"
 	"strings"
 	"testing"
@@ -58,12 +57,12 @@ func makeRootPEM(t *testing.T, cn string) (string, string) {
 
 // isrgRows renders the two mandatory members of every happy-path
 // fixture report (the guard is always on — the mini reports carry the
-// real ISRG pair, the files the cmd embed rides).
+// real ISRG pair, the files this package embeds since the R16 move).
 func isrgRows(t *testing.T) [][]string {
 	t.Helper()
 	rows := make([][]string, 0, 2)
 	for _, name := range []string{"isrgrootx1.pem", "isrg-root-x2.pem"} {
-		body, err := os.ReadFile(path.Join("..", "..", "cmd", name))
+		body, err := os.ReadFile(name)
 		if err != nil {
 			t.Fatalf("the ISRG fixture is missing: %s", err)
 		}
