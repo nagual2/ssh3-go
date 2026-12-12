@@ -18,6 +18,14 @@
 //	            0600) — the pre-seeded key survives the first daemon
 //	            lifetime
 //
+//	keygen out.key [rsa]
+//	            generate the private key of a pair (ed25519, or
+//	            rsa2048 on request), 0600 — the csr command consumes it
+//	csr key.pem out.csr cn [san]
+//	            build the certificate request: the CN rides the
+//	            subject, the optional san carries the dns:/ip:/email:
+//	            forms separated by commas — ssh3-ca signs it
+//
 // The scheduler units ride the packaging (the systemd user
 // service+timer of the daily calendar); the enable stays the owner's
 // step. The Windows twin is a schtasks one-liner (the README carries
@@ -27,10 +35,12 @@ package main
 import (
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 
+	"github.com/francoismichel/ssh3/internal/pki"
 	"github.com/francoismichel/ssh3/internal/ticketkey"
 	"github.com/francoismichel/ssh3/internal/trustupdate"
 )
@@ -56,7 +66,18 @@ func usage() {
 			"              generate a session ticket key file (the nginx\n"+
 			"              80-byte form the daemon reads: 16 name + 32 hmac\n"+
 			"              + 32 aes, 0600) - the pre-seeded key survives the\n"+
-			"              first daemon lifetime\n",
+			"              first daemon lifetime\n"+
+			"\n"+
+			"the ca flow commands (the ssh3-c wave 19 canon: the client\n"+
+			"side signs the CSR with ssh3-ca):\n"+
+			"\n"+
+			"  keygen out.key [rsa]\n"+
+			"              generate the private key (ed25519, or rsa2048),\n"+
+			"              0600\n"+
+			"  csr key.pem out.csr cn [san]\n"+
+			"              build the CSR: the CN rides the subject, the\n"+
+			"              optional san takes dns:/ip:/email: forms\n"+
+			"              separated by commas\n",
 		os.Args[0])
 }
 
@@ -107,6 +128,36 @@ func run(args []string) int {
 			return exitStale
 		}
 		log.Info().Msgf("the session ticket key %s generated (the nginx 80-byte form)", args[1])
+		return 0
+
+	case "keygen":
+		// keygen out.key [rsa] (the C canon positional form)
+		if len(args) < 2 || len(args) > 3 || (len(args) == 3 && args[2] != "rsa") {
+			fmt.Fprintf(os.Stderr, "ssh3-cert: keygen wants out.key [rsa]\n")
+			return exitStale
+		}
+		if err := pki.Keygen(args[1], len(args) == 3); err != nil {
+			log.Error().Msgf("ssh3-cert: %s", err)
+			return exitStale
+		}
+		kind := "ed25519"
+		if len(args) == 3 {
+			kind = "rsa2048"
+		}
+		log.Info().Msgf("the private key %s generated (%s, 0600)", args[1], kind)
+		return 0
+
+	case "csr":
+		// csr key.pem out.csr cn [san] (the C canon positional form)
+		if len(args) < 4 || len(args) > 5 {
+			fmt.Fprintf(os.Stderr, "ssh3-cert: csr wants key.pem out.csr cn [san]\n")
+			return exitStale
+		}
+		if err := pki.CSR(args[1], args[2], args[3], strings.Join(args[4:], " ")); err != nil {
+			log.Error().Msgf("ssh3-cert: %s", err)
+			return exitStale
+		}
+		log.Info().Msgf("the CSR %s built for CN=%q", args[2], args[3])
 		return 0
 
 	default:

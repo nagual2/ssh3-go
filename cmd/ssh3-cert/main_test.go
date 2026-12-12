@@ -134,3 +134,50 @@ func TestDispatchRefusals(t *testing.T) {
 		t.Errorf("the unknown command exited %d, want 255", code)
 	}
 }
+
+func TestKeygenSubcommand(t *testing.T) {
+	dir := t.TempDir()
+	keyPath := filepath.Join(dir, "out.key")
+	if code := run([]string{"keygen", keyPath}); code != 0 {
+		t.Fatalf("keygen exited %d, want 0", code)
+	}
+	if _, err := os.Stat(keyPath); err != nil {
+		t.Fatalf("the key must land: %s", err)
+	}
+	// the overwrite refusal and the argument shapes
+	if code := run([]string{"keygen", keyPath}); code != 255 {
+		t.Fatalf("the second keygen must refuse, got %d", code)
+	}
+	if code := run([]string{"keygen"}); code != 255 {
+		t.Fatalf("the keyless keygen must refuse, got %d", code)
+	}
+	if code := run([]string{"keygen", filepath.Join(dir, "b.key"), "bogus"}); code != 255 {
+		t.Fatalf("the unknown kind must refuse, got %d", code)
+	}
+}
+
+func TestCsrSubcommand(t *testing.T) {
+	dir := t.TempDir()
+	keyPath := filepath.Join(dir, "k.pem")
+	if code := run([]string{"keygen", keyPath}); code != 0 {
+		t.Fatalf("keygen exited %d, want 0", code)
+	}
+	csrPath := filepath.Join(dir, "r.csr")
+	if code := run([]string{"csr", keyPath, csrPath, "srv.example.lan", "dns:srv.example.lan,ip:192.0.2.7"}); code != 0 {
+		t.Fatalf("csr exited %d, want 0", code)
+	}
+	b, err := os.ReadFile(csrPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if block, _ := pem.Decode(b); block == nil {
+		t.Fatalf("the CSR must land PEM")
+	}
+	// the refusal shapes: the short argv and the bad SAN form
+	if code := run([]string{"csr", keyPath, csrPath}); code != 255 {
+		t.Fatalf("the short csr must refuse, got %d", code)
+	}
+	if code := run([]string{"csr", keyPath, filepath.Join(dir, "x.csr"), "cn", "bogus:x"}); code != 255 {
+		t.Fatalf("the bad SAN form must refuse, got %d", code)
+	}
+}
