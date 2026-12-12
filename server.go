@@ -67,6 +67,24 @@ func NewServer(maxPacketSize uint64, defaultDatagramQueueSize uint64, h3Server *
 	return ssh3Server
 }
 
+// SessionAttachHeader computes the x-ssh3-session-attached value of a
+// token-carrying 200 (the C wave 21, the re-dial attach verdict):
+// ("1"|"0", true) when the verdict rides, ("", false) when the answer
+// keeps the old wire shape — no hook installed (the verdict-less builds,
+// the interop servers) or a tokenless dial (the foreign and the
+// previous-release clients). The emission belongs BEFORE the stream
+// hijack of the server (HTTPStreamer.HTTPStream() flushes the header
+// section): see server_auth's serveConversation.
+func SessionAttachHeader(hook func(username, token string) bool, username, token string) (string, bool) {
+	if hook == nil || token == "" {
+		return "", false
+	}
+	if hook(username, token) {
+		return "1", true
+	}
+	return "0", true
+}
+
 // ServeQUICConn drives the accept loops of a single QUIC connection, replacing
 // the v0.49 http3.Server.StreamHijacker dispatch which no longer exists in
 // quic-go v0.63. Every bidirectional stream is classified by its first QUIC
@@ -308,6 +326,13 @@ func (s *Server) GetHTTPHandlerFunc(ctx context.Context) AuthenticatedHandlerFun
 				newConv.SetMultiplexed()
 			}
 
+			// the attach verdict of the re-dial (the C wave 21) does NOT
+			// ride here: quic-go hijacks the control stream before the
+			// handler runs (HTTPStreamer.HTTPStream() flushes the header
+			// section), so the fields set in this closure never reach the
+			// wire. The verdict emission lives in server_auth's
+			// serveConversation, before the hijack — the only writable
+			// point of the CONNECT response.
 			w.WriteHeader(200)
 			log.Debug().Msgf(
 				"accepted SSH3 CONNECT for user %s on control stream %d",

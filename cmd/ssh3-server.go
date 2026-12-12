@@ -1684,7 +1684,18 @@ func ServerMain() int {
 		}
 	})
 	ssh3Handler := ssh3Server.GetHTTPHandlerFunc(context.Background())
-	handler, err := server_auth.HandleAuths(context.Background(), enablePasswordLogin, 30000, ssh3Handler, clientCertCfg)
+	// the attach verdict peek of the CONNECT 200 (the C wave 21): the lot
+	// lookup rides before the response, the binding itself stays with the
+	// first session channel (SPEC §17.3). The emission rides before the
+	// stream hijack (the server_auth serveConversation); the disabled lot
+	// rides the fresh verdict.
+	parkAttachHook := func(username, token string) bool {
+		if globalParkLot == nil || !globalParkLot.Enabled() {
+			return false
+		}
+		return globalParkLot.Find(username, token, time.Now()) != nil
+	}
+	handler, err := server_auth.HandleAuths(context.Background(), enablePasswordLogin, 30000, ssh3Handler, clientCertCfg, parkAttachHook)
 	if err != nil {
 		log.Error().Msgf("Could not get authentication handlers: %s", err)
 		return -1

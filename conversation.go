@@ -55,6 +55,10 @@ type Conversation struct {
 
 	multiplexed  atomic.Bool // set by a control master's CONNECT (stage 3.5)
 	sessionToken string      // the x-ssh3-session-token of the CONNECT (SPEC §17.1)
+
+	// the x-ssh3-session-attached verdict of the CONNECT response (the C
+	// wave 21); written once by the conversation establishment
+	sessionAttached SessionAttach
 }
 
 // compressAlgorithm returns the codec of the compressed data frames of
@@ -203,6 +207,15 @@ func (c *Conversation) EstablishClientConversation(req *http.Request, qconn *qui
 			log.Debug().Msgf("server has valid version \"%s\" (protocol version = %s, software version = %s)",
 				serverVersionStr, serverVersion.GetProtocolVersion(), serverVersion.GetSoftwareVersion())
 		}
+
+		// the attach verdict of the re-dial (the C wave 21): the field
+		// rides only the token-carrying 200 of a verdict-capable server;
+		// the absent field keeps the unknown state and the previous shape
+		if value := rsp.Header.Get("x-ssh3-session-attached"); value != "" {
+			c.sessionAttached = parseSessionAttached(value)
+			log.Debug().Msgf("the server answered the attach verdict: %s", value)
+		}
+
 		return rsp, rs, serverVersion, nil
 	}
 
@@ -673,4 +686,36 @@ func (c *Conversation) SetSessionToken(token string) {
 		token = token[:maxSessionTokenLen]
 	}
 	c.sessionToken = token
+}
+
+// SessionAttach names the x-ssh3-session-attached verdict of the CONNECT
+// response (the C wave 21): Yes when the server bound the parked session
+// of the token, No when a fresh session opened, Unknown when the answer
+// carried no field (the previous releases and the foreign servers keep
+// the old wire shape).
+type SessionAttach int
+
+const (
+	SessionAttachUnknown SessionAttach = iota
+	SessionAttachYes
+	SessionAttachNo
+)
+
+// parseSessionAttached reads the wire value of x-ssh3-session-attached
+// (the C parser): only the one-byte "1" reads as the attached verdict,
+// every other value rides the fresh-session one.
+func parseSessionAttached(value string) SessionAttach {
+	if value == "1" {
+		return SessionAttachYes
+	}
+	return SessionAttachNo
+}
+
+// SessionAttached returns the attach verdict of the CONNECT response (the
+// C wave 21): the token-carrying 200 of a verdict-capable server names
+// whether the parked session of the token was bound (Yes) or a fresh
+// session opened (No); Unknown rides the absent field (the previous
+// releases, the foreign servers, and every non-200 answer).
+func (c *Conversation) SessionAttached() SessionAttach {
+	return c.sessionAttached
 }

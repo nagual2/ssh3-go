@@ -28,6 +28,8 @@ import (
 	"os"
 	"strconv"
 	"time"
+
+	"github.com/francoismichel/ssh3"
 )
 
 // ReconnectMode selects the reconnect semantics of a run (SPEC §17.4).
@@ -64,6 +66,11 @@ const (
 	// reconnectBudgetExhaustedLine is the single error line of the silent
 	// budget exhaustion (the C canon ddef881/6dcc744).
 	reconnectBudgetExhaustedLine = "ssh3: the reconnect budget exhausted (the server session parking window)"
+
+	// reconnectSessionGoneLine is the single error line of the verdict
+	// refusal (the C wave 21): a re-dial that would open a fresh session
+	// closes the run instead.
+	reconnectSessionGoneLine = "ssh3: the session is gone on the server, the reconnect opens no new session (--reconnect-new-session allows it)"
 )
 
 // ReconnectPolicy carries the reconnect mechanics of a run (SPEC §17.4).
@@ -131,6 +138,17 @@ func newReconnectPolicy(noStdin bool, keyword, modeEnv, intervalEnv string) Reco
 		return ReconnectPolicy{Mode: ReconnectHold, Interval: interval}
 	}
 	return ReconnectPolicy{Mode: ReconnectOff, Interval: interval}
+}
+
+// reconnectVerdictOpens decides whether the response of a re-dial may open
+// a session (the C wave 21 verdict): the attach=no answer opens only with
+// the owner's --reconnect-new-session; yes and unknown (the foreign and
+// the previous-release servers carry no field) keep the ride.
+func reconnectVerdictOpens(attached ssh3.SessionAttach, newSessionAllowed bool) bool {
+	if attached == ssh3.SessionAttachNo {
+		return newSessionAllowed
+	}
+	return true
 }
 
 // reconnectShape carries the resolved run shape for the reconnect gates: the

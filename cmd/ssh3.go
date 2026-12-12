@@ -1016,6 +1016,8 @@ func ClientMain() int {
 	noStdin := flag.Bool("n", false, "silent automatic reconnect (the ssh3-c -n): the session re-dials without banners on a connection loss, "+
 		"the retry budget of 10 x 30 s covers the server parking window (SSH3_CLI_RECONNECT_INTERVAL overrides the interval); "+
 		"NOTE: deviates from the ssh(1) stdin-null meaning, mirrored from the ssh3-c client")
+	reconnectNewSessionFlag := flag.Bool("reconnect-new-session", false, "a reconnect after a lost session opens a fresh session when the server cannot attach the parked one (the ssh3-c --reconnect-new-session); "+
+		"without it the re-dial closes the connection with an error line")
 	configFileFlag := flag.String("F", "", "specifies an alternative per-user configuration file (default ~/.ssh/config)")
 	forcePTY := flag.Bool("t", false, "force pseudo-terminal allocation, even when the local standard input is not a terminal")
 	noPTY := flag.Bool("T", false, "disable pseudo-terminal allocation, even for an interactive session (RequestTTY=no)")
@@ -2321,6 +2323,10 @@ func ClientMain() int {
 	// the parked session instead of respawning. The single-run shapes return
 	// from their branches on the first pass and never loop.
 	reconnectAttempts := 0
+	// the lost-session mark of the verdict (the C s3_cli_reconnect_dial):
+	// set when a session of this process died, the next successful dial
+	// answers the x-ssh3-session-attached verdict
+	reconnectDial := false
 	for {
 		// each attempt rides its own setup deadline (the C dispatch re-arms
 		// the setup window per outer pass)
@@ -2391,6 +2397,18 @@ func ClientMain() int {
 		// connection from the dial context once it is returned, so releasing the
 		// timer here leaves the established session untouched
 		cancelDial()
+
+		// the reconnect verdict (the C wave 21): a re-dial after a lost
+		// session rides into the SAME session or closes the connection —
+		// the ssh3-c server of 0.5.23+ names the outcome in
+		// x-ssh3-session-attached, the absent field of the previous
+		// releases and the foreign servers keeps the previous shape
+		if reconnectDial && shape.sessionShell() &&
+			!reconnectVerdictOpens(c.Conversation.SessionAttached(), *reconnectNewSessionFlag) {
+			fmt.Fprintf(os.Stderr, "%s\n", reconnectSessionGoneLine)
+			c.Close()
+			return exitReconnectError
+		}
 
 		var escapeCfg *client.EscapeConfig
 		if escapeChar != 0 {
@@ -2557,6 +2575,12 @@ func ClientMain() int {
 		// the stale stdin pump of the dead session holds a blocking console
 		// read: reclaim the console for the hold window or the next ride
 		unblockStaleStdinPump()
+
+		// the re-dials after this point carry the lost-session verdict (the
+		// C s3_cli_reconnect_dial): the next successful dial answers
+		// x-ssh3-session-attached and a fresh session refuses without
+		// --reconnect-new-session
+		reconnectDial = true
 
 		if time.Since(sessionStart) >= reconnectPolicy.Interval {
 			reconnectAttempts = 0

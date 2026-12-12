@@ -15,7 +15,7 @@ import (
 	"github.com/rs/zerolog/log"
 )
 
-func HandleAuths(ctx context.Context, enablePasswordLogin bool, defaultMaxPacketSize uint64, handlerFunc ssh3.AuthenticatedHandlerFunc, clientCert *ClientCertConfig) (http.HandlerFunc, error) {
+func HandleAuths(ctx context.Context, enablePasswordLogin bool, defaultMaxPacketSize uint64, handlerFunc ssh3.AuthenticatedHandlerFunc, clientCert *ClientCertConfig, sessionAttachHook func(username, token string) bool) (http.HandlerFunc, error) {
 	if runtime.GOOS != "linux" && enablePasswordLogin {
 		return nil, fmt.Errorf("password login not supported on %s/%s systems", runtime.GOOS, runtime.GOARCH)
 	}
@@ -83,6 +83,14 @@ func HandleAuths(ctx context.Context, enablePasswordLogin bool, defaultMaxPacket
 		// conversation-create failure after the headers flushed is
 		// internal and leaves the stream to the teardown.
 		serveConversation := func(username string) {
+			// the attach verdict of the re-dial (the C wave 21): the
+			// emission rides BEFORE the stream hijack — HTTPStream()
+			// flushes the header section of the CONNECT response, and
+			// the fields set after it never reach the wire. The binding
+			// itself stays with the first session channel (SPEC §17.3).
+			if value, ok := ssh3.SessionAttachHeader(sessionAttachHook, username, r.Header.Get("x-ssh3-session-token")); ok {
+				w.Header().Set("x-ssh3-session-attached", value)
+			}
 			str := w.(http3.HTTPStreamer).HTTPStream()
 			conv, err := ssh3.NewServerConversation(qconn.Context(), str, qconn, qconn, defaultMaxPacketSize, peerVersion)
 			if err != nil {
